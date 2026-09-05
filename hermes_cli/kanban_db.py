@@ -47,10 +47,10 @@ overrides still work:
   paths. Useful for tests and unusual deployments.
 
 The dispatcher injects ``HERMES_KANBAN_DB``,
-``HERMES_KANBAN_WORKSPACES_ROOT``, and ``HERMES_KANBAN_BOARD`` into
-worker subprocess env so workers converge on the exact DB the
-dispatcher used to claim their task — even under unusual symlink or
-Docker layouts.
+``HERMES_KANBAN_WORKSPACES_ROOT``, ``HERMES_KANBAN_ATTACHMENTS_ROOT``, and
+``HERMES_KANBAN_BOARD`` into worker subprocess env so workers converge on the
+exact board paths the dispatcher used to claim their task — even under unusual
+symlink or Docker layouts.
 
 Schema is intentionally small: tasks, task_links, task_comments,
 task_events.  The ``workspace_kind`` field decouples coordination from git
@@ -10657,6 +10657,20 @@ def _worker_terminal_timeout_env(
     return str(desired)
 
 
+def _load_worker_config(hermes_home: Optional[str]) -> Optional[dict]:
+    """Load one assignee profile's effective config under a context-local home."""
+    if not hermes_home:
+        return None
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from hermes_cli.config import load_config
+
+    token = set_hermes_home_override(hermes_home)
+    try:
+        return load_config()
+    finally:
+        reset_hermes_home_override(token)
+
+
 def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[str]]:
     """Return the assigned profile's effective CLI toolsets for a worker.
 
@@ -10671,16 +10685,12 @@ def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[st
     if not hermes_home:
         return None
     try:
-        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-        from hermes_cli.config import load_config
         from hermes_cli.tools_config import _get_platform_tools
 
-        token = set_hermes_home_override(hermes_home)
-        try:
-            cfg = load_config()
-            toolsets = sorted(_get_platform_tools(cfg, "cli"))
-        finally:
-            reset_hermes_home_override(token)
+        cfg = _load_worker_config(hermes_home)
+        if cfg is None:
+            return None
+        toolsets = sorted(_get_platform_tools(cfg, "cli"))
         return toolsets or None
     except Exception as exc:
         _log.debug(
@@ -10689,6 +10699,40 @@ def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[st
             exc,
         )
         return None
+
+
+def _apply_worker_home_env(env: dict[str, str], hermes_home: str) -> None:
+    """Recompute HOME from the assignee profile, never the dispatcher's config."""
+    try:
+        cfg = _load_worker_config(hermes_home) or {}
+        terminal_cfg = cfg.get("terminal", {}) if isinstance(cfg, dict) else {}
+        if not isinstance(terminal_cfg, dict):
+            terminal_cfg = {}
+        home_mode = str(terminal_cfg.get("home_mode") or "auto")
+    except Exception as exc:
+        _log.debug(
+            "kanban worker: could not resolve terminal.home_mode for HERMES_HOME=%r (%s); using auto",
+            hermes_home,
+            exc,
+        )
+        home_mode = "auto"
+
+    # Set an explicit target-profile mode so get_subprocess_home() cannot fall
+    # back to the dispatcher's process-global TERMINAL_HOME_MODE.
+    env["TERMINAL_HOME_MODE"] = home_mode
+    # Keep the assignee override active while HOME is derived. An outer gateway
+    # profile ContextVar outranks env["HERMES_HOME"] inside _profile_home_path().
+    from hermes_constants import (
+        apply_subprocess_home_env,
+        reset_hermes_home_override,
+        set_hermes_home_override,
+    )
+
+    token = set_hermes_home_override(hermes_home)
+    try:
+        apply_subprocess_home_env(env)
+    finally:
+        reset_hermes_home_override(token)
 
 
 _retagged_workspace_roots: set[str] = set()
@@ -10715,6 +10759,37 @@ def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
         _retagged_workspace_roots.add(workspaces_root_path)
     except Exception as exc:
         _log.debug("kanban worker: legacy session retag skipped (%s)", exc)
+
+
+_KANBAN_WORKER_PARENT_ENV_KEYS = frozenset({
+    # Process launch, account home, and temporary-file discovery.
+    "PATH", "PATHEXT", "HOME", "HERMES_REAL_HOME", "USER", "USERNAME",
+    "LOGNAME", "SHELL", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "TMP",
+    "TEMP", "TMPDIR", "TERMUX_VERSION", "PREFIX", "ANDROID_ROOT",
+    "ANDROID_DATA", "WSL_DISTRO_NAME", "WSL_INTEROP", "KUBERNETES_SERVICE_HOST",
+    # Windows process bootstrap. SYSTEMROOT is required for side-by-side
+    # assemblies; the remaining paths are conventional CLI state locations.
+    "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "APPDATA",
+    "LOCALAPPDATA", "PROGRAMDATA", "ALLUSERSPROFILE", "PROGRAMFILES",
+    "PROGRAMFILES(X86)", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)",
+    "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "OS",
+    # Locale, terminal rendering, and Python's Windows UTF-8 bootstrap.
+    "LANG", "LANGUAGE", "LC_ALL", "LC_ADDRESS", "LC_COLLATE", "LC_CTYPE",
+    "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_MESSAGES", "LC_MONETARY",
+    "LC_NAME", "LC_NUMERIC", "LC_PAPER", "LC_TELEPHONE", "LC_TIME", "TZ",
+    "TERM", "COLORTERM", "NO_COLOR", "FORCE_COLOR", "PYTHONUTF8",
+    "PYTHONIOENCODING", "__CF_USER_TEXT_ENCODING",
+    # Explicit network transport compatibility. These names may contain proxy
+    # credentials, so additions require the same scrutiny as any secret key.
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy",
+    "https_proxy", "all_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+    "GIT_SSL_CAINFO", "HERMES_CA_BUNDLE",
+    # User-session endpoints needed by interactive/browser-capable workers.
+    "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY",
+    "XAUTHORITY", "SSH_AUTH_SOCK",
+})
 
 
 def _default_spawn(
@@ -10744,7 +10819,18 @@ def _default_spawn(
     profile_arg = normalize_profile_name(task.assignee)
 
     prompt = f"work kanban task {task.id}"
-    env = dict(os.environ)
+    # A dispatched worker is a fresh profile process, not an extension of the
+    # long-lived gateway process. Start from a small compatibility envelope;
+    # profile credentials/config are loaded by hermes_cli.main after HERMES_HOME
+    # is pinned below. A blocklist cannot contain unknown custom secret names.
+    from tools.environments.local import build_subprocess_env
+
+    inherited = {
+        key: value
+        for key, value in os.environ.items()
+        if key in _KANBAN_WORKER_PARENT_ENV_KEYS
+    }
+    env = build_subprocess_env(inherited, scrub_secrets=True)
     # The dispatcher is detached from every conversation. Its worker must never
     # inherit routing mirrored by a previous gateway turn, even before the first
     # session binds ContextVars in this process.
@@ -10763,7 +10849,9 @@ def _default_spawn(
     # being invisible to kanban workers.
     from hermes_cli.profiles import resolve_profile_env
     try:
-        env["HERMES_HOME"] = resolve_profile_env(profile_arg)
+        worker_home = resolve_profile_env(profile_arg)
+        env["HERMES_HOME"] = worker_home
+        _apply_worker_home_env(env, worker_home)
     except FileNotFoundError:
         # Profile dir doesn't exist — defer resolution to the CLI's
         # _apply_profile_override() via HERMES_PROFILE (set below).
@@ -10821,14 +10909,15 @@ def _default_spawn(
     )
     if foreground_timeout is not None:
         env["TERMINAL_MAX_FOREGROUND_TIMEOUT"] = foreground_timeout
-    # Pin the shared board + workspaces root the dispatcher resolved, so
-    # that even when the worker activates a profile (`hermes -p <name>`
-    # rewrites HERMES_HOME), its kanban paths still match the
-    # dispatcher's. Belt-and-braces with the `get_default_hermes_root()`
-    # resolution in `kanban_home()` — symmetric resolution is the norm,
-    # but unusual symlink / Docker layouts are caught here too.
+    # Pin the shared board paths the dispatcher resolved, so that even when the
+    # worker activates a profile (`hermes -p <name>` rewrites HERMES_HOME), its
+    # kanban database, workspaces, and attachments still match the dispatcher's.
+    # Belt-and-braces with the `get_default_hermes_root()` resolution in
+    # `kanban_home()` — symmetric resolution is the norm, but unusual symlink /
+    # Docker layouts are caught here too.
     env["HERMES_KANBAN_DB"] = str(kanban_db_path(board=board))
     env["HERMES_KANBAN_WORKSPACES_ROOT"] = str(workspaces_root(board=board))
+    env["HERMES_KANBAN_ATTACHMENTS_ROOT"] = str(attachments_root(board=board))
     _retag_legacy_worker_sessions(env["HERMES_KANBAN_WORKSPACES_ROOT"])
     # Board slug — the final defense-in-depth pin. If the worker ever
     # resolves kanban paths without the DB / workspaces env vars, the

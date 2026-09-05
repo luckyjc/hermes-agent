@@ -26,6 +26,7 @@ import queue
 import random
 import re
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -2730,6 +2731,66 @@ def _backup_db_file(db_path: Path) -> "Tuple[Optional[Path], Optional[str]]":
         return None, f"backup copy failed: {exc}"
 
 
+_PRIVATE_STATE_MODE = 0o600
+
+
+def _private_state_paths(db_path: Path) -> "Tuple[Path, Path, Path]":
+    return (
+        db_path,
+        db_path.with_name(db_path.name + "-wal"),
+        db_path.with_name(db_path.name + "-shm"),
+    )
+
+
+def _harden_private_state_file(path: Path) -> None:
+    """Make one owner-owned regular SQLite state file private without opening it."""
+    try:
+        before = os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if (
+        not stat.S_ISREG(before.st_mode)
+        or not hasattr(os, "geteuid")
+        or before.st_uid != os.geteuid()
+    ):
+        return
+    before_mode = stat.S_IMODE(before.st_mode)
+    if before_mode == _PRIVATE_STATE_MODE:
+        return
+    try:
+        os.chmod(path, _PRIVATE_STATE_MODE, follow_symlinks=False)
+    except (OSError, NotImplementedError) as exc:
+        raise PermissionError(
+            f"{path} has mode 0{before_mode:o}; failed to chmod it to 0600"
+        ) from exc
+    after = os.stat(path, follow_symlinks=False)
+    if (
+        (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+        or not stat.S_ISREG(after.st_mode)
+        or stat.S_IMODE(after.st_mode) != _PRIVATE_STATE_MODE
+    ):
+        after_mode = stat.S_IMODE(after.st_mode)
+        raise PermissionError(
+            f"{path} remains 0{after_mode:o}; expected the same regular file at 0600"
+        )
+
+
+def _ensure_private_state_files(db_path: Path) -> None:
+    """Create/harden state.db and its SQLite sidecars as owner-only on POSIX."""
+    if os.name == "nt" or str(db_path) == ":memory:" or str(db_path).startswith("file:"):
+        return
+    if not os.path.lexists(db_path):
+        from hermes_cli.sqlite_safe_read import offline_file_access
+
+        with offline_file_access(db_path, what="precreate"):
+            if not os.path.lexists(db_path):
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+                fd = os.open(db_path, flags, _PRIVATE_STATE_MODE)
+                os.close(fd)
+    for path in _private_state_paths(db_path):
+        _harden_private_state_file(path)
+
+
 def preflight_db_writability(
     db_path: Path,
     *,
@@ -4694,6 +4755,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 if qpath is None and self.db_path.exists() and is_zeroed_state_db(self.db_path):
                     raise sqlite3.DatabaseError(msg)
 
+            _ensure_private_state_files(self.db_path)
+
             def _connect_and_init():
                 self._conn = _connect_tracked_db(
                     str(self.db_path),
@@ -4715,6 +4778,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 self._conn.execute("PRAGMA foreign_keys=ON")
                 self._fts_cjk_loaded = load_fts5_cjk_extension(self._conn)
                 self._init_schema()
+                _ensure_private_state_files(self.db_path)
 
             def _connect_and_init_with_lock_patience():
                 # Lock contention during open: _init_schema's DDL/reconcile

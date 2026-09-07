@@ -444,6 +444,34 @@ class TestPostSetup:
 
 
 class TestToolHandlers:
+    @pytest.mark.parametrize(
+        ("retain_async", "expected", "pending_ops"),
+        [(None, True, {"op-manual"}), (False, False, set())],
+        ids=("default-async", "configured-sync"),
+    )
+    def test_retain_uses_configured_async_mode(
+        self, provider_with_config, retain_async, expected, pending_ops
+    ):
+        overrides = {} if retain_async is None else {"retain_async": retain_async}
+        provider = provider_with_config(**overrides)
+        provider._client.aretain_batch = MagicMock(
+            return_value=SimpleNamespace(
+                operation_id="op-manual", operation_ids=None
+            )
+        )
+        provider._run_hindsight_operation = lambda operation: operation(
+            provider._client
+        )
+
+        result = json.loads(provider.handle_tool_call(
+            "hindsight_retain", {"content": "user likes dark mode"}
+        ))
+
+        assert result["result"] == "Memory stored successfully."
+        call_kwargs = provider._client.aretain_batch.call_args.kwargs
+        assert call_kwargs["retain_async"] is expected
+        assert provider._pending_retain_ops == pending_ops
+
     def test_retain_success(self, provider):
         result = json.loads(provider.handle_tool_call(
             "hindsight_retain", {"content": "user likes dark mode"}

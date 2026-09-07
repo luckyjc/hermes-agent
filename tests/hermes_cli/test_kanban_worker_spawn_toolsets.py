@@ -24,6 +24,52 @@ def _make_task(kb, *, assignee: str):
     )
 
 
+def test_default_spawn_scrubs_gateway_secrets_without_multiplex(monkeypatch, tmp_path):
+    """A non-multiplex gateway must not leak its secrets into a worker."""
+    root = tmp_path / ".hermes"
+    profile = root / "profiles" / "elias"
+    profile.mkdir(parents=True)
+    profile.joinpath("config.yaml").write_text(
+        "toolsets:\n  - kanban\n", encoding="utf-8"
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    real_home = tmp_path / "real-home"
+    real_home.mkdir()
+
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("HOME", str(real_home))
+    monkeypatch.setenv("TERMINAL_HOME_MODE", "real")
+    monkeypatch.setenv("OPENAI_API_KEY", "canonical-provider-secret")
+    monkeypatch.setenv("GATEWAY_RELAY_SECRET", "canonical-gateway-secret")
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    monkeypatch.setattr(kbd, "_resolve_hermes_argv", lambda: ["hermes"])
+    captured = {}
+
+    class FakeProc:
+        pid = 4241
+
+    def fake_popen(cmd, *args, **kwargs):
+        captured["env"] = dict(kwargs.get("env") or {})
+        return FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    assert kbd._default_spawn(
+        _make_task(kb, assignee="elias"), str(workspace)
+    ) == 4241
+
+    env = captured["env"]
+    assert "OPENAI_API_KEY" not in env
+    assert "GATEWAY_RELAY_SECRET" not in env
+    assert env["HERMES_HOME"] == str(profile)
+    assert env["HOME"] == str(real_home)
+    assert env["TERMINAL_HOME_MODE"] == "real"
+
+
 def test_default_spawn_pins_assignee_profile_cli_toolsets(monkeypatch, tmp_path):
     """Manual profile assignment should keep that profile's CLI tools.
 

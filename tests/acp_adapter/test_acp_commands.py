@@ -163,6 +163,25 @@ async def test_acp_cancel_publishes_hard_stop_while_holding_runtime_lock():
     assert state.interrupted_prompt_text == "original request"
 
 
+@pytest.mark.asyncio
+async def test_cancelled_turn_accepts_null_final_response():
+    acp_agent, state, _fake, conn = make_agent_and_state()
+    state.is_running = True
+    state.cancel_event.set()
+
+    response = await acp_agent._finish_turn(
+        state,
+        state.session_id,
+        conn,
+        {"final_response": None, "interrupted": True},
+        state.session_id,
+        False,
+    )
+
+    assert response.stop_reason == "cancelled"
+    assert state.is_running is False
+
+
 
 
 
